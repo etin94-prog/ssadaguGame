@@ -22,7 +22,7 @@
   .score div { background:var(--panel); border:1px solid var(--line); text-align:center; border-radius:8px; padding:4px; font-size:.875rem; color:var(--muted); }
   .score strong { display:block; color:var(--text); font-size:1.25rem; font-variant-numeric:tabular-nums; }
   .arena { position:relative; margin:8px 0; overflow:hidden; border:1px solid var(--line); border-radius:12px; background:var(--panel); }
-  canvas { display:block; width:100%; height:auto; image-rendering:pixelated; }
+  canvas { display:block; width:100%; height:auto; image-rendering:pixelated; touch-action:none; }
   .instruction { text-align:center; min-height:5.3rem; padding:8px 8px 12px; background:var(--panel); }
   #cue { display:block; font-size:clamp(1.1rem, 5.5vw, 1.5rem); font-weight:900; }
   #cue[data-tone="ready"] { color:var(--yellow); }
@@ -33,6 +33,10 @@
   #bar { width:100%; height:100%; transform:scaleX(0); transform-origin:left; background:var(--yellow); }
   .controls { display:grid; gap:8px; }
   .controls button { width:100%; }
+  .counter-controls { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; }
+  .swipe-pad { display:grid; place-items:center; min-height:52px; padding:6px 8px; border:1px dashed var(--line); border-radius:10px; color:var(--muted); text-align:center; touch-action:none; user-select:none; }
+  .swipe-pad[data-active="true"] { border-color:var(--mint); color:var(--mint); background:#17352f; }
+  .counter-controls button { width:auto; font-size:.875rem; }
   #counter:enabled { background:var(--mint); color:var(--bg); }
   .sensor { padding:8px 12px; margin-bottom:8px; border:1px solid var(--line); border-radius:10px; background:var(--panel); }
   .sensor-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px 12px; }
@@ -64,7 +68,7 @@
     <div class="track" aria-hidden="true"><div id="bar"></div></div>
     <div class="instruction" role="status" aria-live="polite" aria-atomic="true">
       <span id="cue">반대쪽으로 피해요</span>
-      <span id="detail">공격 예고를 보고 ‘지금!’ 신호에 맞춰 기울이세요.</span>
+      <span id="detail">손이 날아올 때 반대쪽으로 기울이고, 피한 뒤 스와이프하세요.</span>
     </div>
   </section>
   <section class="sensor" id="sensor" aria-label="기울기 센서" hidden>
@@ -76,7 +80,7 @@
       <span class="sensor-tick" style="left:25%"></span><span class="sensor-tick" style="left:50%"></span><span class="sensor-tick" style="left:75%"></span>
       <span class="sensor-thumb" id="tilt-thumb"></span>
     </div>
-    <div class="sensor-labels" aria-hidden="true"><span>왼쪽 10°</span><span>0°</span><span>오른쪽 10°</span></div>
+    <div class="sensor-labels" aria-hidden="true"><span>왼쪽 6°</span><span>0°</span><span>오른쪽 6°</span></div>
   </section>
   <div class="controls" id="setup">
     <button id="motion" class="primary">기울기로 시작</button>
@@ -84,7 +88,10 @@
     <button id="touch">버튼으로 연습</button>
   </div>
   <div class="controls" id="game" hidden>
-    <button id="counter" disabled>반격</button>
+    <div class="counter-controls">
+      <div class="swipe-pad" id="swipe-pad" aria-label="좌우로 쓸어서 반격하는 영역">← 스와이프 반격 →</div>
+      <button id="counter" disabled>버튼 반격</button>
+    </div>
     <div class="buttons" id="touch-controls" hidden>
       <button id="left">← 왼쪽</button>
       <button id="right">오른쪽 →</button>
@@ -99,9 +106,15 @@ const $ = id => document.getElementById(id);
 const ctx = $('scene').getContext('2d');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const portrait = matchMedia('(orientation: portrait)');
-const timing = { windup: 680, dodge: 750, counter: 650, result: 780 };
-const leanAngle = 10;
+const timing = { windup: 680, dodge: 750, counter: 900, result: 780 };
+const leanAngle = 6;
+const swipeDistance = 28;
 const direction = side => side < 0 ? '왼쪽' : '오른쪽';
+const clamp01 = value => Math.max(0, Math.min(1, value));
+const toReady = [[0, 39, 80], [.48, 58, 51], [1, 78, 35]];
+const toContact = [[0, 78, 35], [.28, 72, 47], [.65, 45, 69], [1, 8, 87]];
+const followThrough = [[0, 8, 87], [1, -42, 99]];
+const returnSlap = [[0, 72, 116], [.32, 53, 80], [.58, 4, 47], [1, -60, 41]];
 
 let mode = null;
 let phase = 'idle';
@@ -111,6 +124,8 @@ let dodge = 0;
 let result = '';
 let earlyTouch = false;
 let swingProgress = 0;
+let counterSide = 0;
+let swipe = null;
 let baseline = null;
 let rawTilt = null;
 let tilt = 0;
@@ -142,30 +157,77 @@ function fighter(x, y, color, skin, hair, grimace) {
   rect(x - 5, y + 32, 10, grimace ? 5 : 2, '#111421');
 }
 
-function draw() {
+function handPosition(frames, progress, side) {
+  const index = frames.findIndex(([at], index) => index > 0 && progress <= at);
+  const [start, startX, startY] = frames[index - 1];
+  const [end, endX, endY] = frames[index];
+  const t = (progress - start) / (end - start);
+  return [120 + side * (startX + (endX - startX) * t), startY + (endY - startY) * t];
+}
+
+function arm(shoulderX, shoulderY, handX, handY, sleeve, skin, side) {
+  const elbowX = (shoulderX + handX) / 2 + side * 10;
+  const elbowY = (shoulderY + handY) / 2 + 9;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(shoulderX, shoulderY);
+  ctx.lineTo(elbowX, elbowY);
+  ctx.lineTo(handX, handY);
+  ctx.lineWidth = 15;
+  ctx.strokeStyle = '#111421';
+  ctx.stroke();
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = sleeve;
+  ctx.stroke();
+  rect(handX - 10, handY - 10, 20, 19, '#111421');
+  rect(handX - 8, handY - 8, 16, 15, skin);
+  for (let finger = 0; finger < 4; finger++) {
+    rect(handX - 8 + finger * 4, handY - 15 + Math.abs(finger - 1) * 2, 3, 10, skin);
+  }
+  rect(handX - side * 9 - 2, handY - 2, 5, 6, skin);
+}
+
+function impact(x, y, color) {
+  rect(x - 2, y - 18, 4, 12, color);
+  rect(x - 2, y + 6, 4, 12, color);
+  rect(x - 18, y - 2, 12, 4, color);
+  rect(x + 6, y - 2, 12, 4, color);
+  rect(x - 4, y - 4, 8, 8, '#f6f4ff');
+}
+
+function draw(now = performance.now()) {
   rect(0, 0, 240, 134, '#222840');
   for (let y = 4; y < 134; y += 8) rect(0, y, 240, 1, '#2b324d');
   rect(0, 108, 240, 26, '#343d5a');
   for (let x = 0; x < 240; x += 24) rect(x, 111, 13, 2, '#677397');
-  const duck = playerOffset;
-  const opponentShift = result === 'counter' && !reducedMotion.matches ? attack * 10 : 0;
+  const resultTime = timing.result - (deadline - now);
+  const strike = reducedMotion.matches ? .67 : clamp01(resultTime / 310);
+  const counterHit = result === 'counter' && strike >= .58;
+  const opponentShift = counterHit && !reducedMotion.matches ? -counterSide * 15 * (1 - clamp01((strike - .58) / .7)) : 0;
   fighter(120 + opponentShift, 22, '#dd637c', '#ffd0a2', '#652d52', phase === 'dodge');
   if (phase === 'windup' || phase === 'dodge' || result === 'hit' || phase === 'counter') {
-    const swing = phase === 'windup' ? 0 : result === 'hit' ? 1 : swingProgress;
-    const handX = 120 + attack * (71 - swing * 47);
-    const handY = 42 + swing * 29;
-    const armX = 120 + attack * (58 - swing * 20);
-    rect(Math.min(handX, armX), handY + 8, Math.abs(armX - handX) + 8, 12, '#dd637c');
-    rect(handX - 9, handY, 18, 18, '#ffd0a2');
-    rect(handX - 13, handY + 4, 6, 8, '#ffd0a2');
+    const ready = reducedMotion.matches ? 1 : clamp01((1 - (deadline - now) / timing.windup) * 1.65);
+    const pose = phase === 'windup' ? handPosition(toReady, ready, attack)
+      : result === 'hit' ? handPosition(followThrough, clamp01(resultTime / 180), attack)
+        : handPosition(toContact, swingProgress, attack);
+    arm(120 + attack * 24, 77, ...pose, '#dd637c', '#ffd0a2', attack);
+    if (phase === 'dodge' && !reducedMotion.matches && swingProgress > .35) {
+      const behind = handPosition(toContact, swingProgress - .22, attack);
+      rect(behind[0] - 5, behind[1] - 9, 14, 2, '#ffb899');
+    }
   }
-  const playerX = 120 + duck + (result === 'hit' && !reducedMotion.matches ? -attack * 9 : 0);
+  const playerX = 120 + playerOffset + (result === 'hit' && !reducedMotion.matches ? -attack * 9 * (1 - clamp01(resultTime / 220)) : 0);
   rect(playerX - 33, 117, 66, 17, '#102b34');
   rect(playerX - 25, 120, 50, 14, '#4ab7a4');
   rect(playerX - 15, 100, 30, 23, '#182237');
   rect(playerX - 12, 97, 24, 22, '#293a55');
-  if (result === 'counter') rect(115 + dodge * 12, 53, 12, 12, '#8bfac7');
-  if (result === 'hit') rect(112, 91, 16, 3, '#ff8f92');
+  if (result === 'counter' && (strike < 1 || reducedMotion.matches)) {
+    const hand = handPosition(returnSlap, strike, counterSide);
+    arm(playerX + counterSide * 16, 125, ...hand, '#4ab7a4', '#ffe3b8', counterSide);
+    if (counterHit && strike < .9) impact(120, 47, '#8bfac7');
+  }
+  if (result === 'hit' && resultTime < 180) impact(120, 91, '#ff8f92');
 }
 
 function cue(title, detail, tone = '') {
@@ -181,8 +243,10 @@ function updateScore() {
 function enter(next, deadlineAt = 0) {
   phase = next;
   deadline = deadlineAt;
+  swipe = null;
   if (phase === 'dodge') swingProgress = reducedMotion.matches ? 1 : 0;
   $('counter').disabled = phase !== 'counter';
+  $('swipe-pad').dataset.active = phase === 'counter';
   draw();
 }
 
@@ -206,7 +270,7 @@ function advance(now) {
     case 'waiting':
       attack = Math.random() < 0.5 ? -1 : 1;
       earlyTouch = false;
-      cue(`${direction(attack)}에서 공격!`, mode === 'motion' ? '손이 움직일 때까지 10° 아래로 유지하세요.' : '신호를 기다리세요.', 'ready');
+      cue(`${direction(attack)}에서 손을 들어요`, '손이 날아오기 시작할 때까지 기다리세요.', 'ready');
       enter('windup', now + timing.windup);
       break;
     case 'windup':
@@ -242,18 +306,36 @@ function attemptDodge(side, now) {
   dodge = side;
   score.dodges++;
   updateScore();
-  cue('피했어요! 반격 기회', '시간이 지나기 전에 반격 버튼을 누르세요.', 'good');
+  cue('피했어요! 스와이프', '대결 화면이나 반격 영역을 좌우로 쓸어보세요.', 'good');
   enter('counter', now + timing.counter);
 }
 
-function counter() {
+function counter(side = dodge || 1) {
   const now = performance.now();
   if (phase !== 'counter' || now >= deadline) return;
+  counterSide = -side;
   score.counters++;
   updateScore();
   result = 'counter';
   cue('반격 성공!', '다음 공격을 준비하세요.', 'good');
   enter('result', now + timing.result);
+}
+
+function startSwipe(event) {
+  if (phase !== 'counter' || swipe || !event.isPrimary || event.button !== 0) return;
+  swipe = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  event.currentTarget.setPointerCapture(event.pointerId);
+}
+
+function readSwipe(event) {
+  if (swipe?.id !== event.pointerId) return;
+  const dx = event.clientX - swipe.x;
+  const dy = event.clientY - swipe.y;
+  if (Math.abs(dx) >= swipeDistance && Math.abs(dx) > Math.abs(dy)) counter(Math.sign(dx));
+}
+
+function endSwipe(event) {
+  if (swipe?.id === event.pointerId) swipe = null;
 }
 
 function start(input) {
@@ -287,7 +369,7 @@ function reset(message = '') {
   $('motion').disabled = false;
   $('motion').textContent = '기울기로 시작';
   $('input-info').textContent = message;
-  cue('반대쪽으로 피해요', '공격 예고를 보고 ‘지금!’ 신호에 맞춰 기울이세요.');
+  cue('반대쪽으로 피해요', '손이 날아올 때 반대쪽으로 기울이고, 피한 뒤 스와이프하세요.');
   enter('idle');
 }
 
@@ -347,7 +429,7 @@ function finishCalibration() {
   } else {
     $('motion').disabled = false;
     $('motion').textContent = '게임 시작';
-    cue('좌우로 기울여보세요', '가운데에서 10°에 닿으면 기울기 숫자가 초록색으로 바뀝니다.');
+    cue('좌우로 기울여보세요', `가운데에서 ${leanAngle}°에 닿으면 기울기 숫자가 초록색으로 바뀝니다.`);
     enter('idle');
   }
 }
@@ -382,7 +464,7 @@ async function startMotion(play) {
 
 function renderSensor(smoothing) {
   shownTilt += (tilt - shownTilt) * smoothing;
-  const position = Math.min(100, Math.max(0, 50 + shownTilt * 2.5));
+  const position = Math.min(100, Math.max(0, 50 + shownTilt * 25 / leanAngle));
   $('tilt-thumb').style.transform = `translateX(${position}%)`;
   const reached = Math.abs(tilt) >= leanAngle;
   $('sensor').dataset.lean = reached;
@@ -403,10 +485,11 @@ function frame(now) {
   const movingHand = !reducedMotion.matches && (phase === 'dodge' || (phase === 'counter' && swingProgress < 1));
   if (movingHand) swingProgress = phase === 'dodge' ? 1 - remaining : Math.min(1, swingProgress + elapsed / timing.dodge);
   const target = (phase === 'counter' || result === 'counter') ? dodge * 27 : 0;
-  if (playerOffset !== target || movingHand) {
+  const animatedPose = !reducedMotion.matches && (phase === 'windup' || (phase === 'result' && result !== ''));
+  if (playerOffset !== target || movingHand || animatedPose) {
     playerOffset += (target - playerOffset) * smoothing;
     if (Math.abs(target - playerOffset) < 0.1) playerOffset = target;
-    draw();
+    draw(now);
   }
   $('bar').style.transform = `scaleX(${remaining})`;
   requestAnimationFrame(frame);
@@ -417,7 +500,14 @@ $('sensor-test').addEventListener('click', () => startMotion(false));
 $('calibrate').addEventListener('click', beginCalibration);
 $('touch').addEventListener('click', () => { reset(); start('touch'); });
 $('stop').addEventListener('click', () => reset());
-$('counter').addEventListener('click', counter);
+$('counter').addEventListener('click', () => counter());
+for (const surface of [$('scene'), $('swipe-pad')]) {
+  surface.addEventListener('pointerdown', startSwipe);
+  surface.addEventListener('pointermove', readSwipe);
+  surface.addEventListener('pointerup', event => { readSwipe(event); endSwipe(event); });
+  surface.addEventListener('pointercancel', endSwipe);
+  surface.addEventListener('lostpointercapture', endSwipe);
+}
 $('left').addEventListener('click', () => attemptDodge(-1, performance.now()));
 $('right').addEventListener('click', () => attemptDodge(1, performance.now()));
 document.addEventListener('keydown', event => {
