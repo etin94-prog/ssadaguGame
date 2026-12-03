@@ -34,6 +34,18 @@
   .controls { display:grid; gap:8px; }
   .controls button { width:100%; }
   #counter:enabled { background:var(--mint); color:var(--bg); }
+  .sensor { padding:8px 12px; margin-bottom:8px; border:1px solid var(--line); border-radius:10px; background:var(--panel); }
+  .sensor-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px 12px; }
+  .sensor-head p { margin:0; font-size:.875rem; }
+  #tilt-value { display:block; font-size:1.25rem; font-weight:900; font-variant-numeric:tabular-nums; }
+  #tilt-status { color:var(--muted); }
+  .sensor-axis { position:relative; height:12px; margin:8px 8px 2px; border-radius:10px; background:var(--line); }
+  .sensor-tick { position:absolute; top:0; width:2px; height:100%; background:var(--muted); }
+  .sensor-thumb { position:absolute; inset:0; transform:translateX(50%); }
+  .sensor-thumb::after { content:''; position:absolute; width:14px; height:18px; top:-3px; border-radius:5px; transform:translateX(-50%); background:var(--text); }
+  .sensor[data-lean="true"] #tilt-value { color:var(--mint); }
+  .sensor[data-lean="true"] .sensor-thumb::after { background:var(--mint); }
+  .sensor-labels { display:grid; grid-template-columns:repeat(3,1fr); margin-inline:calc(12.5% + 6px); color:var(--muted); font-size:.8125rem; text-align:center; }
   #input-info { min-height:1.5em; margin:8px 0 0; text-align:center; color:var(--muted); font-size:.875rem; }
   [hidden] { display:none !important; }
   @media (max-height:570px) and (orientation:landscape) { canvas { max-height:150px; object-fit:contain; } }
@@ -55,8 +67,20 @@
       <span id="detail">공격 예고를 보고 ‘지금!’ 신호에 맞춰 기울이세요.</span>
     </div>
   </section>
+  <section class="sensor" id="sensor" aria-label="기울기 센서" hidden>
+    <div class="sensor-head">
+      <div><p id="tilt-status" role="status">센서 연결 중</p><span id="tilt-value">—</span></div>
+      <button id="calibrate" disabled>영점 맞추기</button>
+    </div>
+    <div class="sensor-axis" aria-hidden="true">
+      <span class="sensor-tick" style="left:25%"></span><span class="sensor-tick" style="left:50%"></span><span class="sensor-tick" style="left:75%"></span>
+      <span class="sensor-thumb" id="tilt-thumb"></span>
+    </div>
+    <div class="sensor-labels" aria-hidden="true"><span>왼쪽 10°</span><span>0°</span><span>오른쪽 10°</span></div>
+  </section>
   <div class="controls" id="setup">
     <button id="motion" class="primary">기울기로 시작</button>
+    <button id="sensor-test">센서만 테스트</button>
     <button id="touch">버튼으로 연습</button>
   </div>
   <div class="controls" id="game" hidden>
@@ -75,9 +99,9 @@ const $ = id => document.getElementById(id);
 const ctx = $('scene').getContext('2d');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const portrait = matchMedia('(orientation: portrait)');
-const timing = { windup: 680, dodge: 330, counter: 650, result: 780 };
-const leanAngle = 17;
-const neutralAngle = 8;
+const timing = { windup: 680, dodge: 450, counter: 650, result: 780 };
+const leanAngle = 10;
+const neutralAngle = 4;
 const direction = side => side < 0 ? '왼쪽' : '오른쪽';
 
 let mode = null;
@@ -88,9 +112,17 @@ let dodge = 0;
 let result = '';
 let early = false;
 let baseline = null;
+let rawTilt = null;
 let tilt = 0;
+let shownTilt = 0;
 let lean = 0;
+let calibration = null;
 let calibrationTimer;
+let sampleTimer;
+let sensorActive = false;
+let startAfterCalibration = false;
+let playerOffset = 0;
+let lastFrame = 0;
 let startRequest = 0;
 let score = { dodges: 0, hits: 0, counters: 0 };
 
@@ -116,7 +148,7 @@ function draw() {
   for (let y = 4; y < 134; y += 8) rect(0, y, 240, 1, '#2b324d');
   rect(0, 108, 240, 26, '#343d5a');
   for (let x = 0; x < 240; x += 24) rect(x, 111, 13, 2, '#677397');
-  const duck = (phase === 'counter' || result === 'counter') ? dodge * 27 : 0;
+  const duck = playerOffset;
   const opponentShift = result === 'counter' && !reducedMotion.matches ? attack * 10 : 0;
   fighter(120 + opponentShift, 22, '#dd637c', '#ffd0a2', '#652d52', phase === 'dodge');
   if (phase === 'windup' || phase === 'dodge' || result === 'hit' || phase === 'counter') {
@@ -173,7 +205,7 @@ function advance(now) {
   switch (phase) {
     case 'waiting':
       attack = Math.random() < 0.5 ? -1 : 1;
-      early = mode === 'motion' && Math.abs(tilt) > neutralAngle;
+      early = mode === 'motion' && Math.abs(tilt) >= leanAngle;
       cue(`${direction(attack)}에서 공격!`, '가운데 자세로 신호를 기다리세요.', 'ready');
       enter('windup', now + timing.windup);
       break;
@@ -225,7 +257,6 @@ function counter() {
 }
 
 function start(input) {
-  clearTimeout(calibrationTimer);
   mode = input;
   score = { dodges: 0, hits: 0, counters: 0 };
   updateScore();
@@ -233,51 +264,103 @@ function start(input) {
   $('game').hidden = false;
   $('stop').hidden = false;
   $('touch-controls').hidden = input !== 'touch';
-  $('input-info').textContent = input === 'touch' ? '키보드 ← → 로 회피 · 스페이스로 반격' : '기울기 0°';
+  $('input-info').textContent = input === 'touch' ? '키보드 ← → 로 회피 · 스페이스로 반격' : '';
   wait(performance.now(), '준비!', '공격이 어느 쪽에서 오는지 보세요.');
 }
 
 function reset(message = '') {
   startRequest++;
   clearTimeout(calibrationTimer);
+  clearTimeout(sampleTimer);
   window.removeEventListener('deviceorientation', readTilt);
   mode = null;
-  baseline = null;
-  tilt = lean = 0;
+  sensorActive = startAfterCalibration = false;
+  baseline = rawTilt = calibration = null;
+  tilt = shownTilt = lean = playerOffset = 0;
   result = '';
   $('stop').hidden = true;
   $('game').hidden = true;
   $('setup').hidden = false;
+  $('sensor').hidden = true;
+  $('sensor-test').hidden = false;
+  $('sensor-test').disabled = false;
   $('motion').disabled = false;
+  $('motion').textContent = '기울기로 시작';
   $('input-info').textContent = message;
   cue('반대쪽으로 피해요', '공격 예고를 보고 ‘지금!’ 신호에 맞춰 기울이세요.');
   enter('idle');
 }
 
-function readTilt(event) {
-  if (!Number.isFinite(event.gamma) || !portrait.matches) return;
-  if (baseline === null) {
-    baseline = event.gamma;
-    start('motion');
+function readTilt({ beta, gamma }) {
+  if (!Number.isFinite(gamma) || !portrait.matches) return;
+  const radians = Math.PI / 180;
+  // Project gravity onto the phone's left/right axis, even near upright.
+  rawTilt = Math.asin(Math.cos((beta ?? 0) * radians) * Math.sin(gamma * radians)) / radians;
+  if (calibration) {
+    calibration.sum += rawTilt;
+    calibration.count++;
+    if (calibration.count === 1) {
+      clearTimeout(sampleTimer);
+      calibrationTimer = setTimeout(finishCalibration, 400);
+    }
     return;
   }
-  const now = performance.now();
-  tilt = event.gamma - baseline;
-  $('input-info').textContent = `기울기 ${Math.round(tilt)}°`;
+  if (baseline === null) return;
+  tilt = Math.round((rawTilt - baseline) * 10) / 10;
   if (Math.abs(tilt) <= neutralAngle) lean = 0;
   const side = Math.sign(tilt);
   if (Math.abs(tilt) >= leanAngle && side !== lean) {
     lean = side;
-    attemptDodge(side, now);
+    attemptDodge(side, performance.now());
   }
 }
 
-async function startMotion() {
+function beginCalibration() {
+  calibration = { sum: 0, count: 0 };
+  baseline = null;
+  tilt = shownTilt = lean = 0;
+  result = '';
+  $('calibrate').disabled = true;
+  $('motion').disabled = true;
+  $('tilt-status').textContent = '영점 맞추는 중';
+  $('tilt-value').textContent = '—';
+  cue('폰을 편하게 잡아주세요', '반 초 정도 그대로 있으면 지금 자세가 0°가 돼요.');
+  enter('calibrating');
+  if (rawTilt !== null) {
+    calibration.sum = rawTilt;
+    calibration.count = 1;
+    calibrationTimer = setTimeout(finishCalibration, 400);
+  } else {
+    sampleTimer = setTimeout(() => reset('센서 값이 들어오지 않아요. Safari나 Chrome에서 직접 열어주세요.'), 2200);
+  }
+}
+
+function finishCalibration() {
+  baseline = calibration.sum / calibration.count;
+  calibration = null;
+  $('tilt-status').textContent = '영점 맞춤 · 센서 연결됨';
+  $('calibrate').disabled = false;
+  renderSensor(0);
+  if (mode === 'motion') {
+    wait(performance.now(), '영점 맞춤 완료', '잠시 뒤 다음 공격이 시작돼요.');
+  } else if (startAfterCalibration) {
+    start('motion');
+  } else {
+    $('motion').disabled = false;
+    $('motion').textContent = '게임 시작';
+    cue('좌우로 기울여보세요', '가운데에서 10°에 닿으면 기울기 숫자가 초록색으로 바뀝니다.');
+    enter('idle');
+  }
+}
+
+async function startMotion(play) {
+  if (sensorActive && baseline !== null) return start('motion');
   if (!isSecureContext) return reset('센서를 쓰려면 HTTPS 주소로 열어주세요.');
   if (!portrait.matches) return reset('폰을 세로로 세우고 시작해주세요.');
   if (typeof DeviceOrientationEvent === 'undefined') return reset('모션 센서를 읽을 수 없어요. 버튼으로 연습할 수 있어요.');
   const request = ++startRequest;
   $('motion').disabled = true;
+  $('sensor-test').disabled = true;
   try {
     if (typeof DeviceOrientationEvent.requestPermission === 'function') {
       const permission = await DeviceOrientationEvent.requestPermission();
@@ -288,21 +371,48 @@ async function startMotion() {
     if (request === startRequest) reset('모션 센서 권한을 확인해주세요. 버튼으로 연습할 수 있어요.');
     return;
   }
+  if (request !== startRequest || !portrait.matches) return;
+  sensorActive = true;
+  startAfterCalibration = play;
   $('stop').hidden = false;
-  cue('폰을 가운데로', '세로로 편하게 잡은 자세를 기준으로 삼아요.');
+  $('sensor').hidden = false;
+  $('sensor-test').hidden = true;
   window.addEventListener('deviceorientation', readTilt);
-  calibrationTimer = setTimeout(() => reset('센서 값이 들어오지 않아요. Safari나 Chrome에서 직접 열어주세요.'), 2200);
+  beginCalibration();
+}
+
+function renderSensor(smoothing) {
+  shownTilt += (tilt - shownTilt) * smoothing;
+  const position = Math.min(100, Math.max(0, 50 + shownTilt * 2.5));
+  $('tilt-thumb').style.transform = `translateX(${position}%)`;
+  const reached = Math.abs(tilt) >= leanAngle;
+  $('sensor').dataset.lean = reached;
+  if (baseline === null) return;
+  const value = tilt === 0 ? '0.0°' : `${direction(tilt)} ${Math.abs(tilt).toFixed(1)}°`;
+  const label = reached ? `${value} · 회피 기준 도달` : value;
+  if ($('tilt-value').textContent !== label) $('tilt-value').textContent = label;
 }
 
 function frame(now) {
   advance(now);
+  const smoothing = reducedMotion.matches ? 1 : 1 - Math.exp(-(now - lastFrame) / 45);
+  lastFrame = now;
+  if (sensorActive) renderSensor(smoothing);
+  const target = (phase === 'counter' || result === 'counter') ? dodge * 27 : 0;
+  if (playerOffset !== target) {
+    playerOffset += (target - playerOffset) * smoothing;
+    if (Math.abs(target - playerOffset) < 0.1) playerOffset = target;
+    draw();
+  }
   const duration = timing[phase];
   const remaining = duration && phase !== 'result' ? Math.max(0, (deadline - now) / duration) : 0;
   $('bar').style.transform = `scaleX(${remaining})`;
   requestAnimationFrame(frame);
 }
 
-$('motion').addEventListener('click', startMotion);
+$('motion').addEventListener('click', () => startMotion(true));
+$('sensor-test').addEventListener('click', () => startMotion(false));
+$('calibrate').addEventListener('click', beginCalibration);
 $('touch').addEventListener('click', () => { reset(); start('touch'); });
 $('stop').addEventListener('click', () => reset());
 $('counter').addEventListener('click', counter);
@@ -319,8 +429,12 @@ document.addEventListener('keydown', event => {
     counter();
   }
 });
-portrait.addEventListener('change', () => { if (mode === 'motion' && !portrait.matches) reset('폰을 세로로 세우고 다시 시작해주세요.'); });
-document.addEventListener('visibilitychange', () => { if (document.hidden && mode) reset('화면을 벗어나 게임을 멈췄어요.'); });
+portrait.addEventListener('change', () => {
+  if (!portrait.matches && (sensorActive || $('motion').disabled)) reset('폰을 세로로 세우고 다시 시작해주세요.');
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && (mode || sensorActive || $('motion').disabled)) reset('화면을 벗어나 게임을 멈췄어요.');
+});
 draw();
 requestAnimationFrame(frame);
 </script>
