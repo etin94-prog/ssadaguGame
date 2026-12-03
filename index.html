@@ -68,7 +68,7 @@
     <div class="track" aria-hidden="true"><div id="bar"></div></div>
     <div class="instruction" role="status" aria-live="polite" aria-atomic="true">
       <span id="cue">반대쪽으로 피해요</span>
-      <span id="detail">손이 날아올 때 반대쪽으로 기울이고, 피한 뒤 스와이프하세요.</span>
+      <span id="detail">손이 얼굴에 닿기 직전에 기울이고, 피한 뒤 스와이프하세요.</span>
     </div>
   </section>
   <section class="sensor" id="sensor" aria-label="기울기 센서" hidden>
@@ -106,14 +106,15 @@ const $ = id => document.getElementById(id);
 const ctx = $('scene').getContext('2d');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const portrait = matchMedia('(orientation: portrait)');
-const timing = { windup: 680, dodge: 750, counter: 900, result: 780 };
+const timing = { windup: 680, dodge: 750, nearContact: 240, followThrough: 180, counter: 900, result: 780 };
 const leanAngle = 6;
 const swipeDistance = 28;
 const direction = side => side < 0 ? '왼쪽' : '오른쪽';
 const clamp01 = value => Math.max(0, Math.min(1, value));
 const toReady = [[0, 39, 80], [.48, 58, 51], [1, 78, 35]];
-const toContact = [[0, 78, 35], [.28, 72, 47], [.65, 45, 69], [1, 8, 87]];
-const followThrough = [[0, 8, 87], [1, -42, 99]];
+const toContact = [[0, 78, 35], [.28, 72, 47], [.65, 38, 78], [1, 8, 93]];
+const hitThrough = [[0, 8, 93], [1, -42, 99]];
+const missThrough = [[0, 8, 93], [.52, -24, 81], [1, -67, 76]];
 const returnSlap = [[0, 72, 116], [.32, 53, 80], [.58, 4, 47], [1, -60, 41]];
 
 let mode = null;
@@ -122,8 +123,9 @@ let deadline = 0;
 let attack = 0;
 let dodge = 0;
 let result = '';
-let earlyTouch = false;
-let swingProgress = 0;
+let missReason = '';
+let dodgeCueShown = false;
+let attackContactAt = 0;
 let counterSide = 0;
 let swipe = null;
 let baseline = null;
@@ -196,6 +198,10 @@ function impact(x, y, color) {
   rect(x - 4, y - 4, 8, 8, '#f6f4ff');
 }
 
+function attackInMotion(now) {
+  return phase === 'dodge' || ((phase === 'counter' || result === 'counter') && now < attackContactAt + timing.followThrough);
+}
+
 function draw(now = performance.now()) {
   rect(0, 0, 240, 134, '#222840');
   for (let y = 4; y < 134; y += 8) rect(0, y, 240, 1, '#2b324d');
@@ -206,22 +212,26 @@ function draw(now = performance.now()) {
   const counterHit = result === 'counter' && strike >= .58;
   const opponentShift = counterHit && !reducedMotion.matches ? -counterSide * 15 * (1 - clamp01((strike - .58) / .7)) : 0;
   fighter(120 + opponentShift, 22, '#dd637c', '#ffd0a2', '#652d52', phase === 'dodge');
-  if (phase === 'windup' || phase === 'dodge' || result === 'hit' || phase === 'counter') {
+  if (phase === 'windup' || attackInMotion(now) || result === 'hit') {
     const ready = reducedMotion.matches ? 1 : clamp01((1 - (deadline - now) / timing.windup) * 1.65);
+    const swing = reducedMotion.matches ? 1 : clamp01(1 - (attackContactAt - now) / timing.dodge);
+    const follow = clamp01((now - attackContactAt) / timing.followThrough);
     const pose = phase === 'windup' ? handPosition(toReady, ready, attack)
-      : result === 'hit' ? handPosition(followThrough, clamp01(resultTime / 180), attack)
-        : handPosition(toContact, swingProgress, attack);
+      : result === 'hit' ? handPosition(hitThrough, follow, attack)
+        : follow > 0 ? handPosition(missThrough, follow, attack) : handPosition(toContact, swing, attack);
     arm(120 + attack * 24, 77, ...pose, '#dd637c', '#ffd0a2', attack);
-    if (phase === 'dodge' && !reducedMotion.matches && swingProgress > .35) {
-      const behind = handPosition(toContact, swingProgress - .22, attack);
+    if (phase === 'dodge' && !reducedMotion.matches && swing > .35) {
+      const behind = handPosition(toContact, swing - .22, attack);
       rect(behind[0] - 5, behind[1] - 9, 14, 2, '#ffb899');
     }
   }
   const playerX = 120 + playerOffset + (result === 'hit' && !reducedMotion.matches ? -attack * 9 * (1 - clamp01(resultTime / 220)) : 0);
-  rect(playerX - 33, 117, 66, 17, '#102b34');
-  rect(playerX - 25, 120, 50, 14, '#4ab7a4');
-  rect(playerX - 15, 100, 30, 23, '#182237');
-  rect(playerX - 12, 97, 24, 22, '#293a55');
+  const torsoX = 120 + (playerX - 120) * .48;
+  const headDrop = Math.abs(playerOffset) * .13;
+  rect(torsoX - 33, 117, 66, 17, '#102b34');
+  rect(torsoX - 25, 120, 50, 14, '#4ab7a4');
+  rect(playerX - 15, 100 + headDrop, 30, 23, '#182237');
+  rect(playerX - 12, 97 + headDrop, 24, 22, '#293a55');
   if (result === 'counter' && (strike < 1 || reducedMotion.matches)) {
     const hand = handPosition(returnSlap, strike, counterSide);
     arm(playerX + counterSide * 16, 125, ...hand, '#4ab7a4', '#ffe3b8', counterSide);
@@ -244,7 +254,10 @@ function enter(next, deadlineAt = 0) {
   phase = next;
   deadline = deadlineAt;
   swipe = null;
-  if (phase === 'dodge') swingProgress = reducedMotion.matches ? 1 : 0;
+  if (phase === 'dodge') {
+    attackContactAt = deadlineAt;
+    dodgeCueShown = false;
+  }
   $('counter').disabled = phase !== 'counter';
   $('swipe-pad').dataset.active = phase === 'counter';
   draw();
@@ -265,24 +278,26 @@ function resolveHit(now, reason) {
 }
 
 function advance(now) {
-  if (!deadline || now < deadline) return;
+  if (!deadline || now < deadline) {
+    if (phase === 'dodge' && !dodgeCueShown && now >= attackContactAt - timing.nearContact) {
+      dodgeCueShown = true;
+      cue(`지금! ${direction(-attack)}으로`, mode === 'motion' ? '폰을 살짝 기울이세요.' : '방향 버튼을 누르세요.', 'good');
+    }
+    return;
+  }
   switch (phase) {
     case 'waiting':
       attack = Math.random() < 0.5 ? -1 : 1;
-      earlyTouch = false;
+      missReason = mode === 'motion' && Math.abs(tilt) >= leanAngle ? '너무 일찍 기울였어요.' : '';
       cue(`${direction(attack)}에서 손을 들어요`, '손이 날아오기 시작할 때까지 기다리세요.', 'ready');
       enter('windup', now + timing.windup);
       break;
     case 'windup':
-      if (earlyTouch || (mode === 'motion' && Math.abs(tilt) >= leanAngle)) {
-        resolveHit(now, '너무 빨리 움직였어요.');
-      } else {
-        cue(`지금! ${direction(-attack)}으로`, mode === 'motion' ? '폰을 기울이세요.' : '방향 버튼을 누르세요.', 'good');
-        enter('dodge', now + timing.dodge);
-      }
+      cue('손이 날아옵니다', '얼굴 가까이 들어올 때 피하세요.', 'ready');
+      enter('dodge', now + timing.dodge);
       break;
     case 'dodge':
-      resolveHit(now, '회피 타이밍을 놓쳤어요.');
+      resolveHit(now, missReason || '회피 타이밍을 놓쳤어요.');
       break;
     case 'counter':
       cue('회피 성공', '반격 시간이 지났어요.', 'good');
@@ -296,14 +311,18 @@ function advance(now) {
 
 function attemptDodge(side, now) {
   if (!mode) return;
-  if (phase === 'windup') {
-    if (mode === 'touch') earlyTouch = true;
+  if (phase === 'windup' || (phase === 'dodge' && now < attackContactAt - timing.nearContact)) {
+    missReason = '너무 일찍 움직였어요.';
     return;
   }
   if (phase !== 'dodge') return;
-  if (now >= deadline) return resolveHit(now, '회피 타이밍을 놓쳤어요.');
-  if (side === attack) return resolveHit(now, '공격이 오는 쪽으로 움직였어요.');
+  if (now >= attackContactAt) return resolveHit(now, missReason || '회피 타이밍을 놓쳤어요.');
+  if (side === attack) {
+    missReason = '공격이 오는 쪽으로 움직였어요.';
+    return;
+  }
   dodge = side;
+  playerOffset = side * (reducedMotion.matches ? 36 : 22);
   score.dodges++;
   updateScore();
   cue('피했어요! 스와이프', '대결 화면이나 반격 영역을 좌우로 쓸어보세요.', 'good');
@@ -369,7 +388,7 @@ function reset(message = '') {
   $('motion').disabled = false;
   $('motion').textContent = '기울기로 시작';
   $('input-info').textContent = message;
-  cue('반대쪽으로 피해요', '손이 날아올 때 반대쪽으로 기울이고, 피한 뒤 스와이프하세요.');
+  cue('반대쪽으로 피해요', '손이 얼굴에 닿기 직전에 기울이고, 피한 뒤 스와이프하세요.');
   enter('idle');
 }
 
@@ -482,11 +501,10 @@ function frame(now) {
   if (sensorActive) renderSensor(smoothing);
   const duration = timing[phase];
   const remaining = duration && phase !== 'result' ? Math.max(0, (deadline - now) / duration) : 0;
-  const movingHand = !reducedMotion.matches && (phase === 'dodge' || (phase === 'counter' && swingProgress < 1));
-  if (movingHand) swingProgress = phase === 'dodge' ? 1 - remaining : Math.min(1, swingProgress + elapsed / timing.dodge);
-  const target = (phase === 'counter' || result === 'counter') ? dodge * 27 : 0;
-  const animatedPose = !reducedMotion.matches && (phase === 'windup' || (phase === 'result' && result !== ''));
-  if (playerOffset !== target || movingHand || animatedPose) {
+  const previewTilt = mode === 'motion' && baseline !== null && phase !== 'result' ? Math.max(-1, Math.min(1, tilt / leanAngle)) * 8 : 0;
+  const target = (phase === 'counter' || result === 'counter') ? dodge * 36 : previewTilt;
+  const animatedPose = phase === 'counter' || (!reducedMotion.matches && (phase === 'windup' || attackInMotion(now) || (phase === 'result' && result !== '')));
+  if (playerOffset !== target || animatedPose) {
     playerOffset += (target - playerOffset) * smoothing;
     if (Math.abs(target - playerOffset) < 0.1) playerOffset = target;
     draw(now);
