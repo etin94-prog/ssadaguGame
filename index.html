@@ -99,9 +99,8 @@ const $ = id => document.getElementById(id);
 const ctx = $('scene').getContext('2d');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const portrait = matchMedia('(orientation: portrait)');
-const timing = { windup: 680, dodge: 450, counter: 650, result: 780 };
+const timing = { windup: 680, dodge: 750, counter: 650, result: 780 };
 const leanAngle = 10;
-const neutralAngle = 4;
 const direction = side => side < 0 ? '왼쪽' : '오른쪽';
 
 let mode = null;
@@ -110,12 +109,12 @@ let deadline = 0;
 let attack = 0;
 let dodge = 0;
 let result = '';
-let early = false;
+let earlyTouch = false;
+let swingProgress = 0;
 let baseline = null;
 let rawTilt = null;
 let tilt = 0;
 let shownTilt = 0;
-let lean = 0;
 let calibration = null;
 let calibrationTimer;
 let sampleTimer;
@@ -152,10 +151,10 @@ function draw() {
   const opponentShift = result === 'counter' && !reducedMotion.matches ? attack * 10 : 0;
   fighter(120 + opponentShift, 22, '#dd637c', '#ffd0a2', '#652d52', phase === 'dodge');
   if (phase === 'windup' || phase === 'dodge' || result === 'hit' || phase === 'counter') {
-    const swing = phase === 'dodge' || result === 'hit' || phase === 'counter';
-    const handX = 120 + attack * (swing ? 24 : 71);
-    const handY = swing ? 71 : 42;
-    const armX = 120 + attack * (swing ? 38 : 58);
+    const swing = phase === 'windup' ? 0 : result === 'hit' ? 1 : swingProgress;
+    const handX = 120 + attack * (71 - swing * 47);
+    const handY = 42 + swing * 29;
+    const armX = 120 + attack * (58 - swing * 20);
     rect(Math.min(handX, armX), handY + 8, Math.abs(armX - handX) + 8, 12, '#dd637c');
     rect(handX - 9, handY, 18, 18, '#ffd0a2');
     rect(handX - 13, handY + 4, 6, 8, '#ffd0a2');
@@ -182,6 +181,7 @@ function updateScore() {
 function enter(next, deadlineAt = 0) {
   phase = next;
   deadline = deadlineAt;
+  if (phase === 'dodge') swingProgress = reducedMotion.matches ? 1 : 0;
   $('counter').disabled = phase !== 'counter';
   draw();
 }
@@ -205,12 +205,12 @@ function advance(now) {
   switch (phase) {
     case 'waiting':
       attack = Math.random() < 0.5 ? -1 : 1;
-      early = mode === 'motion' && Math.abs(tilt) >= leanAngle;
-      cue(`${direction(attack)}에서 공격!`, '가운데 자세로 신호를 기다리세요.', 'ready');
+      earlyTouch = false;
+      cue(`${direction(attack)}에서 공격!`, mode === 'motion' ? '손이 움직일 때까지 10° 아래로 유지하세요.' : '신호를 기다리세요.', 'ready');
       enter('windup', now + timing.windup);
       break;
     case 'windup':
-      if (early) {
+      if (earlyTouch || (mode === 'motion' && Math.abs(tilt) >= leanAngle)) {
         resolveHit(now, '너무 빨리 움직였어요.');
       } else {
         cue(`지금! ${direction(-attack)}으로`, mode === 'motion' ? '폰을 기울이세요.' : '방향 버튼을 누르세요.', 'good');
@@ -233,7 +233,7 @@ function advance(now) {
 function attemptDodge(side, now) {
   if (!mode) return;
   if (phase === 'windup') {
-    early = true;
+    if (mode === 'touch') earlyTouch = true;
     return;
   }
   if (phase !== 'dodge') return;
@@ -276,7 +276,7 @@ function reset(message = '') {
   mode = null;
   sensorActive = startAfterCalibration = false;
   baseline = rawTilt = calibration = null;
-  tilt = shownTilt = lean = playerOffset = 0;
+  tilt = shownTilt = playerOffset = 0;
   result = '';
   $('stop').hidden = true;
   $('game').hidden = true;
@@ -306,11 +306,10 @@ function readTilt({ beta, gamma }) {
     return;
   }
   if (baseline === null) return;
+  const previous = tilt;
   tilt = Math.round((rawTilt - baseline) * 10) / 10;
-  if (Math.abs(tilt) <= neutralAngle) lean = 0;
   const side = Math.sign(tilt);
-  if (Math.abs(tilt) >= leanAngle && side !== lean) {
-    lean = side;
+  if (Math.abs(tilt) >= leanAngle && previous * side < leanAngle) {
     attemptDodge(side, performance.now());
   }
 }
@@ -318,7 +317,7 @@ function readTilt({ beta, gamma }) {
 function beginCalibration() {
   calibration = { sum: 0, count: 0 };
   baseline = null;
-  tilt = shownTilt = lean = 0;
+  tilt = shownTilt = 0;
   result = '';
   $('calibrate').disabled = true;
   $('motion').disabled = true;
@@ -395,17 +394,20 @@ function renderSensor(smoothing) {
 
 function frame(now) {
   advance(now);
-  const smoothing = reducedMotion.matches ? 1 : 1 - Math.exp(-(now - lastFrame) / 45);
+  const elapsed = now - lastFrame;
+  const smoothing = reducedMotion.matches ? 1 : 1 - Math.exp(-elapsed / 45);
   lastFrame = now;
   if (sensorActive) renderSensor(smoothing);
+  const duration = timing[phase];
+  const remaining = duration && phase !== 'result' ? Math.max(0, (deadline - now) / duration) : 0;
+  const movingHand = !reducedMotion.matches && (phase === 'dodge' || (phase === 'counter' && swingProgress < 1));
+  if (movingHand) swingProgress = phase === 'dodge' ? 1 - remaining : Math.min(1, swingProgress + elapsed / timing.dodge);
   const target = (phase === 'counter' || result === 'counter') ? dodge * 27 : 0;
-  if (playerOffset !== target) {
+  if (playerOffset !== target || movingHand) {
     playerOffset += (target - playerOffset) * smoothing;
     if (Math.abs(target - playerOffset) < 0.1) playerOffset = target;
     draw();
   }
-  const duration = timing[phase];
-  const remaining = duration && phase !== 'result' ? Math.max(0, (deadline - now) / duration) : 0;
   $('bar').style.transform = `scaleX(${remaining})`;
   requestAnimationFrame(frame);
 }
