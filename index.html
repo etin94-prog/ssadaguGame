@@ -106,7 +106,7 @@ const $ = id => document.getElementById(id);
 const ctx = $('scene').getContext('2d');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const portrait = matchMedia('(orientation: portrait)');
-const timing = { windup: 680, dodge: 750, nearContact: 240, followThrough: 180, counter: 900, result: 780 };
+const timing = { windup: 680, dodge: 750, nearContact: 350, followThrough: 180, counter: 900, result: 780 };
 const leanAngle = 6;
 const swipeDistance = 28;
 const direction = side => side < 0 ? '왼쪽' : '오른쪽';
